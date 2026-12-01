@@ -145,16 +145,26 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
     public static void cast(Activity activity, History history) {
         history = history.copy();
         history.setVodPic(ImgUtil.cache(history.getVodPic()));
-        Intent intent = new Intent(activity, VideoActivity.class);
-        intent.putExtra("key", history.getSiteKey()).putExtra("id", history.getVodId());
-        intent.putExtra("name", history.getVodName()).putExtra("history", history.toString());
+        Intent intent = createIntent(activity, history.getSiteKey(), history.getVodId(), history.getVodName(), history.getVodPic());
+        intent.putExtra("history", history.toString());
         intent.putExtra("cast", true);
-        putPic(intent, history.getVodPic());
         activity.startActivity(intent);
     }
 
     public static void collect(Activity activity, String key, String id, String name, String pic) {
         start(activity, key, id, name, pic, null, true, false);
+    }
+
+    public static void collect(Activity activity, String key, Vod item) {
+        Intent intent = createIntent(activity, key, item);
+        intent.putExtra("collect", true);
+        activity.startActivity(intent);
+    }
+
+    public static void start(Activity activity, String key, Vod item, String mark) {
+        Intent intent = createIntent(activity, key, item);
+        intent.putExtra("mark", item.getPlayId().isEmpty() ? mark : null);
+        activity.startActivity(intent);
     }
 
     public static void start(Activity activity, String url) {
@@ -174,15 +184,26 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
     }
 
     public static void start(Activity activity, String key, String id, String name, String pic, String mark, boolean collect, boolean cast) {
-        Intent intent = new Intent(activity, VideoActivity.class);
+        Intent intent = createIntent(activity, key, id, name, pic);
         intent.putExtra("collect", collect);
         intent.putExtra("cast", cast);
         intent.putExtra("mark", mark);
+        activity.startActivity(intent);
+    }
+
+    private static Intent createIntent(Activity activity, String key, Vod item) {
+        Intent intent = createIntent(activity, key, item.getId(), item.getName(), item.getPic());
+        intent.putExtra("playId", item.getPlayId());
+        return intent;
+    }
+
+    private static Intent createIntent(Activity activity, String key, String id, String name, String pic) {
+        Intent intent = new Intent(activity, VideoActivity.class);
         intent.putExtra("name", name);
         intent.putExtra("key", key);
         intent.putExtra("id", id);
         putPic(intent, pic);
-        activity.startActivity(intent);
+        return intent;
     }
 
     private static void putPic(Intent intent, String pic) {
@@ -228,8 +249,9 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
 
     @Override
     public History takeCastHistory() {
-        History history = History.objectFrom(getIntent().getStringExtra("history"));
-        getIntent().removeExtra("history");
+        Intent intent = getIntent();
+        History history = History.objectFrom(intent.getStringExtra("history"));
+        intent.removeExtra("history");
         return history;
     }
 
@@ -284,7 +306,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (TextUtils.isEmpty(intent.getStringExtra("id")) || (isSameVideo(intent) && !intent.hasExtra("history"))) return;
+        if (TextUtils.isEmpty(intent.getStringExtra("id")) || (isSameVideo(intent) && !intent.hasExtra("history") && TextUtils.isEmpty(intent.getStringExtra("playId")))) return;
         mInput.cancelSeek();
         externalPlaybackCompleted = false;
         saveHistory(true);
@@ -331,6 +353,8 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
         mBinding.control.action.prev.setOnClickListener(view -> checkPrev());
         mBinding.control.action.scale.setOnClickListener(view -> onScale());
         mBinding.control.action.speed.setOnClickListener(view -> onSpeed());
+        mBinding.control.action.speed.setUpListener(this::onSpeedAdd);
+        mBinding.control.action.speed.setDownListener(this::onSpeedSub);
         mBinding.control.action.reset.setOnClickListener(view -> onReset());
         mBinding.control.action.replay.setOnClickListener(view -> onReplay());
         mBinding.control.action.parse.setOnClickListener(view -> onParse());
@@ -461,6 +485,16 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
     }
 
     @Override
+    public String getVodPlayId() {
+        return Objects.toString(getIntent().getStringExtra("playId"), "");
+    }
+
+    @Override
+    public void clearVodPlayId() {
+        getIntent().removeExtra("playId");
+    }
+
+    @Override
     public boolean isSiteChangeable() {
         return getSite().isChangeable();
     }
@@ -532,6 +566,8 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
         ExternalPlayback.clearOptions(getIntent());
         getIntent().putExtra("key", item.getSiteKey());
         getIntent().putExtra("id", item.getId());
+        getIntent().putExtra("playId", item.getPlayId());
+        if (!item.getPlayId().isEmpty()) getIntent().removeExtra("mark");
         putPic(getIntent(), item.getPic());
         mBinding.scroll.scrollTo(0, 0);
         mClock.setCallback(null);
@@ -575,6 +611,11 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
     }
 
     @Override
+    protected Float initialPlaybackSpeed() {
+        return mHistory == null ? null : mHistory.getSpeed();
+    }
+
+    @Override
     public void setPlaybackEnding(long endingMs) {
         if (!isWebPlaybackActive() && isPlaybackCurrent()) player().setEnding(endingMs);
     }
@@ -610,7 +651,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
 
     @Override
     public void loadDanmaku(Result result, History history, Episode episode) {
-        VodPlaybackMedia.searchDanmaku(result, history, episode, player()::setDanmaku, player()::addDanmaku);
+        VodPlaybackMedia.searchDanmaku(result, history, episode, () -> isNativePlaybackCurrent() && mVod.isCurrentResult(result), player()::setDanmaku, player()::addDanmaku);
     }
 
     @Override
@@ -620,7 +661,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
         renderFallbackName(item.getName());
         mBinding.video.requestFocus();
         App.removeCallbacks(mR4);
-        setArtwork(item.getPic());
+        renderArtwork(item.getPic());
         checkKeepImg();
         setText(item);
         updateKeep();
@@ -637,7 +678,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
         if (name.isEmpty() && pic.isEmpty()) return;
         if (!name.isEmpty()) renderFallbackName(name);
         if (!name.isEmpty()) setPartAdapter();
-        if (!pic.isEmpty()) setArtwork();
+        if (!pic.isEmpty()) renderArtwork(pic);
         updateKeep();
     }
 
@@ -715,7 +756,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
 
     @Override
     public void renderArtwork(String url) {
-        setArtwork(url);
+        ImgUtil.load(this, url, mArtworkTarget);
     }
 
     @Override
@@ -990,6 +1031,14 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
         hideControl();
     }
 
+    private void onSpeedAdd() {
+        PlaybackAction.adjustSpeed(player(), mBinding.widget.message, true);
+    }
+
+    private void onSpeedSub() {
+        PlaybackAction.adjustSpeed(player(), mBinding.widget.message, false);
+    }
+
     private boolean onSpeedLong() {
         PlaybackAction.toggleSpeed(player(), mBinding.widget.message);
         return true;
@@ -1116,9 +1165,9 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
     }
 
     private void showProgress() {
+        hideCenter();
         mBinding.progress.getRoot().setVisibility(View.VISIBLE);
         App.post(mR3, 0);
-        hideCenter();
         hideError();
     }
 
@@ -1141,6 +1190,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
     }
 
     private void showInfo() {
+        if (isVisible(mBinding.progress.getRoot())) return;
         mBinding.widget.top.setVisibility(View.VISIBLE);
         mBinding.widget.center.setVisibility(View.VISIBLE);
         setSeekPreviewTime(mBinding.widget.duration, mBinding.widget.position, 0);
@@ -1187,15 +1237,6 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
 
     private void setR2Callback() {
         App.post(mR2, 500);
-    }
-
-    private void setArtwork(String url) {
-        mHistory.setVodPic(url);
-        setArtwork();
-    }
-
-    private void setArtwork() {
-        ImgUtil.load(this, mHistory.getVodPic(), mArtworkTarget);
     }
 
     private final CustomTarget<Drawable> mArtworkTarget = new CustomTarget<>() {
@@ -1269,6 +1310,11 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
         @Override
         public void onSaveProgress() {
             saveHistory(true);
+        }
+
+        @Override
+        public void onSpeedChanged(float speed) {
+            if (isNativePlaybackCurrent()) mVod.setSpeed(speed);
         }
 
         @Override
@@ -1592,15 +1638,16 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
 
     @Override
     public void onSeeking(long time) {
+        hideProgress();
         mBinding.widget.center.setVisibility(View.VISIBLE);
         setSeekPreviewTime(mBinding.widget.duration, mBinding.widget.position, time);
         mBinding.widget.statusIcon.setImageResource(time > 0 ? R.drawable.ic_widget_forward : R.drawable.ic_widget_rewind);
-        hideProgress();
     }
 
     @Override
     public void onSeekEnd(long time) {
-        if (seekTo(time)) hideCenter();
+        hideCenter();
+        seekTo(time);
     }
 
     @Override
@@ -1696,7 +1743,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
         mInput.cancelSeek();
         mClock.release();
         saveHistory(true);
-        DanmakuApi.cancel();
+        if (isBindingOwner()) DanmakuApi.cancel();
         RefreshEvent.keep();
         App.removeCallbacks(mR1, mR2, mR3, mR4);
         super.onDestroy();

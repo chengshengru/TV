@@ -124,6 +124,8 @@ public class CastActivity extends PlaybackActivity implements VodInput.Listener 
         mBinding.control.action.video.setOnClickListener(this::onTrack);
         mBinding.control.action.scale.setOnClickListener(view -> onScale());
         mBinding.control.action.speed.setOnClickListener(view -> onSpeed());
+        mBinding.control.action.speed.setUpListener(this::onSpeedAdd);
+        mBinding.control.action.speed.setDownListener(this::onSpeedSub);
         mBinding.control.action.reset.setOnClickListener(view -> onReset());
         mBinding.control.action.player.setOnClickListener(view -> onPlayer());
         mBinding.control.action.decoder.setOnClickListener(view -> onDecoder());
@@ -202,6 +204,14 @@ public class CastActivity extends PlaybackActivity implements VodInput.Listener 
         hideControl();
     }
 
+    private void onSpeedAdd() {
+        PlaybackAction.adjustSpeed(player(), mBinding.widget.message, true);
+    }
+
+    private void onSpeedSub() {
+        PlaybackAction.adjustSpeed(player(), mBinding.widget.message, false);
+    }
+
     private boolean onSpeedLong() {
         PlaybackAction.toggleSpeed(player(), mBinding.widget.message);
         return true;
@@ -234,9 +244,9 @@ public class CastActivity extends PlaybackActivity implements VodInput.Listener 
     }
 
     private void showProgress() {
+        hideCenter();
         mBinding.progress.getRoot().setVisibility(View.VISIBLE);
         App.post(mR2, 0);
-        hideCenter();
         hideError();
     }
 
@@ -259,6 +269,7 @@ public class CastActivity extends PlaybackActivity implements VodInput.Listener 
     }
 
     private void showInfo() {
+        if (isVisible(mBinding.progress.getRoot())) return;
         mBinding.widget.top.setVisibility(View.VISIBLE);
         mBinding.widget.center.setVisibility(View.VISIBLE);
         mBinding.widget.duration.setText(player().getDurationTime());
@@ -438,17 +449,17 @@ public class CastActivity extends PlaybackActivity implements VodInput.Listener 
     @Override
     public void onSeeking(long time) {
         if (player().isEmpty()) return;
+        hideProgress();
         mBinding.widget.center.setVisibility(View.VISIBLE);
         mBinding.widget.duration.setText(player().getDurationTime());
         mBinding.widget.position.setText(player().getPositionTime(time));
         mBinding.widget.statusIcon.setImageResource(time > 0 ? R.drawable.ic_widget_forward : R.drawable.ic_widget_rewind);
-        hideProgress();
     }
 
     @Override
     public void onSeekEnd(long time) {
-        if (player().isEmpty()) return;
-        seekTo(time);
+        hideCenter();
+        if (!player().isEmpty()) seekTo(time);
     }
 
     @Override

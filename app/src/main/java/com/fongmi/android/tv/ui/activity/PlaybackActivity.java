@@ -12,6 +12,7 @@ import android.util.Log;
 import android.util.SparseBooleanArray;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.TextureView;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
@@ -25,6 +26,7 @@ import androidx.lifecycle.Lifecycle;
 import androidx.lifecycle.LiveData;
 import androidx.lifecycle.MutableLiveData;
 import androidx.lifecycle.Observer;
+import androidx.lifecycle.ViewModelProvider;
 import androidx.media3.common.C;
 import androidx.media3.common.DiscMenuController;
 import androidx.media3.common.DiscMenuState;
@@ -50,7 +52,9 @@ import com.fongmi.android.tv.player.LiveDanmaku;
 import com.fongmi.android.tv.player.PlayerManager;
 import com.fongmi.android.tv.player.media.PlaySpec;
 import com.fongmi.android.tv.service.PlaybackService;
+import com.fongmi.android.tv.service.PlaybackServiceConnection;
 import com.fongmi.android.tv.setting.DanmakuSetting;
+import com.fongmi.android.tv.setting.OutputSetting;
 import com.fongmi.android.tv.setting.PlayerSetting;
 import com.fongmi.android.tv.setting.SubtitleSetting;
 import com.fongmi.android.tv.ui.base.BaseActivity;
@@ -84,6 +88,7 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
     private ListenableFuture<MediaController> mControllerFuture;
     private MediaController mController;
     private PlaybackService mService;
+    private PlaybackServiceConnection serviceConnection;
     private PlaybackResume pendingResume;
     private boolean playbackReplaced;
     @Nullable private BrowserWebView webView;
@@ -97,7 +102,6 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
     private boolean audioOnly;
     private boolean scrubbing;
     private boolean redirect;
-    private boolean bound;
     private boolean stop;
     private boolean lock;
 
@@ -473,16 +477,16 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
         return positionMs < 0 ? 0 : Math.clamp(positionMs + deltaMs, 0, durationMs);
     }
 
-    protected boolean seekTo(long deltaMs) {
+    protected void seekTo(long deltaMs) {
         if (isWebPlaybackActive()) {
             long positionMs = getActivePlaybackPosition();
             long durationMs = getActivePlaybackDuration();
-            if (positionMs < 0 || durationMs <= 0) return false;
+            if (positionMs < 0 || durationMs <= 0) return;
             long targetMs = Math.max(0, positionMs + deltaMs);
             boolean seekToEnd = targetMs >= durationMs;
             webView.seekVideo(seekToEnd ? durationMs : targetMs);
             if (!seekToEnd) webView.resumeVideo();
-            return seekToEnd;
+            return;
         }
         PlayerManager player = player();
         long targetMs = Math.max(0, player.getPosition() + deltaMs);
@@ -490,7 +494,6 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
         boolean seekToEnd = durationMs > 0 && targetMs >= durationMs;
         mController.seekTo(seekToEnd ? durationMs : targetMs);
         if (!seekToEnd) mController.play();
-        return seekToEnd;
     }
 
     protected void startPlayer(String key, Result result, boolean useParse, long timeout, MediaMetadata metadata) {
@@ -650,20 +653,26 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
 
     private void startPlayerInternal(String key, Result result, boolean useParse, long timeout, long startPositionMs, MediaMetadata metadata) {
         discMenuHeldKeys.clear();
-        attachPlayerView();
         updateNavigationKey(key);
-        if (result.needParse() || useParse) player().parse(key, result, useParse, metadata, startPositionMs, endingDurationMs());
-        else player().start(PlaySpec.from(result, key, metadata).setEnding(endingDurationMs()), timeout, startPositionMs);
+        boolean parse = result.needParse() || useParse;
+        PlaySpec spec = parse ? PlaySpec.fromParse(result, key, metadata) : PlaySpec.from(result, key, metadata);
+        spec.setEnding(endingDurationMs()).setInitialSpeed(initialPlaybackSpeed());
+        if (parse) player().parse(spec, result, useParse, startPositionMs);
+        else player().start(spec, timeout, startPositionMs);
     }
 
     protected long endingDurationMs() {
         return 0;
     }
 
+    @Nullable
+    protected Float initialPlaybackSpeed() {
+        return null;
+    }
+
     private void bindPlaybackService() {
-        startService(new Intent(this, PlaybackService.class));
-        bindService(new Intent(this, PlaybackService.class).setAction(PlaybackService.LOCAL_BIND_ACTION), this, BIND_AUTO_CREATE);
-        bound = true;
+        serviceConnection = new ViewModelProvider(this).get(PlaybackServiceConnection.class);
+        serviceConnection.attach(this);
     }
 
     private void buildControllerAsync() {
@@ -861,13 +870,22 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
     }
 
     private void syncPlayerView(Player player) {
-        getPlayerView().setPlayer(player);
-        player().bindPlayerView(getPlayerView());
-        danmakuController.bind(getPlayerView());
+        PlayerView playerView = getPlayerView();
+        bindPlayerOutput(playerView, player, OutputSetting.getRender());
+        player().bindPlayerView(playerView);
+        danmakuController.bind(playerView);
         danmakuController.setConfig(player().getDanmakuConfig());
-        getPlayerView().setDiscMenuController(discMenu());
+        playerView.setDiscMenuController(discMenu());
         syncDanmakuSource();
         restoreDebugView();
+    }
+
+    private static void bindPlayerOutput(PlayerView playerView, Player player, int render) {
+        Player previous = playerView.getPlayer();
+        boolean renderChanged = (playerView.getVideoSurfaceView() instanceof TextureView) != (render == OutputSetting.RENDER_TEXTURE);
+        if (previous != null && previous != player && renderChanged) playerView.setPlayer(null);
+        playerView.setRender(render);
+        playerView.setPlayer(player);
     }
 
     private void restoreDebugView() {
@@ -876,7 +894,6 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
 
     private void configurePlayerView() {
         PlayerView playerView = getPlayerView();
-        playerView.setRender(PlayerSetting.getRender());
         danmakuController.setOkHttpClient(OkHttp.player());
         danmakuController.setEnabled(DanmakuSetting.isShow());
         liveDanmaku.setEnabled(DanmakuSetting.isShow());
@@ -971,10 +988,9 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
 
     private void releaseBinding() {
         playbackPlayerState.setValue(null);
-        if (!bound) return;
-        bound = false;
         if (mService != null) mService.removePlayerCallback(mPlayerCallback);
-        unbindService(this);
+        if (serviceConnection != null) serviceConnection.detach(this);
+        serviceConnection = null;
         mService = null;
     }
 
@@ -998,14 +1014,19 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
 
         @Override
         public void onPreloadTransition(Object tag, long oldPositionMs, long oldDurationMs) {
-            if (isNativePlaybackCurrent()) PlaybackActivity.this.onPreloadTransition(tag, oldPositionMs, oldDurationMs);
+            if (!isNativePlaybackCurrent()) return;
+            playbackEndHandled = false;
+            PlaybackActivity.this.onPreloadTransition(tag, oldPositionMs, oldDurationMs);
         }
 
         @Override
         public void onPrepare() {
             if (isNativePlaybackOwner()) {
                 playbackReplaced = false;
+                playbackEndHandled = false;
                 discMenuHeldKeys.clear();
+                attachPlayerView();
+                onVideoSizeChanged(player().getPlayer().getVideoSize());
                 PlaybackActivity.this.onPrepare();
                 if (shouldPausePlayback()) pausePlayback();
             }
@@ -1084,13 +1105,11 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
 
     @Override
     public void onEvents(@NonNull Player player, @NonNull Player.Events events) {
-        if (events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION)) {
-            playbackEndHandled = false;
-            if (pendingResume != null && (mService == null || !pendingResume.matches(player().getPlayer()))) pendingResume = null;
-        }
+        if (events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION) && pendingResume != null && (mService == null || !pendingResume.matches(player().getPlayer()))) pendingResume = null;
         if (events.containsAny(Player.EVENT_TIMELINE_CHANGED, Player.EVENT_POSITION_DISCONTINUITY, Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_PLAYBACK_STATE_CHANGED, Player.EVENT_AVAILABLE_COMMANDS_CHANGED)) updateKeyIncrement();
         if (isNativePlaybackCurrent() && events.containsAny(Player.EVENT_PLAYBACK_STATE_CHANGED, Player.EVENT_DISC_MENU_STATE_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION)) {
-            boolean ended = player.getPlaybackState() == Player.STATE_ENDED && !player.getDiscMenuState().navigationPlaybackOngoing;
+            Player current = player().getPlayer();
+            boolean ended = current.getPlaybackState() == Player.STATE_ENDED && !current.getDiscMenuState().navigationPlaybackOngoing;
             if (!ended) {
                 playbackEndHandled = false;
             } else if (!playbackEndHandled) {
@@ -1156,6 +1175,7 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
         super.onResume();
         claimBinding();
         setRedirect(false);
+        if (!initialized) activateService();
         dispatchPendingObservers();
         updatePlaybackPlayerState();
         getPlayerView().setDiscMenuController(discMenu());
